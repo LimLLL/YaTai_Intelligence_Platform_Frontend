@@ -20,8 +20,64 @@ env:
   NODE_OPTIONS: --max-old-space-size=4096
 
 jobs:
+  # ─── Release: the single draft every build uploads to ─────────────────
+  # 桌面三个 job 并行；若由它们各自「找不到草稿就新建」，几乎同时结束时会建出多个同 tag 草稿，
+  # Android 与 finalize 便无法确定上传目标。所以草稿在构建开始前只建一次。
+  create-release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      id: ${{ steps.release.outputs.id }}
+      tag: ${{ steps.release.outputs.tag }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version from Gitea source
+        id: version
+        env:
+          GITEA_TOKEN: ${{ secrets.GITEA_ACCESS_TOKEN }}
+          GITEA_URL: ${{ secrets.GITEA_REPO_URL }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          # 同桌面 job 的克隆说明；这里只需要版本号
+          host="${GITEA_URL#https://}"; host="${host%%/*}"
+          git -c credential.helper= \
+            -c "credential.https://${host}.helper=!f() { test \"\$1\" = get && printf 'username=%s\npassword=x-oauth-basic\n' \"\$GITEA_TOKEN\"; }; f" \
+            clone --depth 1 "$GITEA_URL" _source
+          echo "version=$(jq -r .version _source/src-tauri/tauri.conf.json)" >> "$GITHUB_OUTPUT"
+          rm -rf _source
+
+      - name: Find or create the draft release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          TAG="app-v${VERSION}"
+          # 草稿查不到 releases/tags/{tag}（只返回已发布的），只能列出全部后按 tag_name 过滤
+          ids=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" --jq ".[] | select(.tag_name == \"$TAG\") | .id")
+          count=$(printf '%s' "$ids" | grep -c . || true)
+          if [ "$count" -gt 1 ]; then
+            echo "::error::Expected at most one release tagged $TAG, found $count"
+            exit 1
+          fi
+          if [ "$count" -eq 1 ]; then
+            # 手动重跑同一版本：沿用已有草稿，正文以本次 RELEASE_NOTE.md 为准
+            id="$ids"
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${id}" -F "body=@RELEASE_NOTE.md" > /dev/null
+          else
+            id=$(gh api -X POST "repos/${GITHUB_REPOSITORY}/releases" \
+              -f tag_name="$TAG" -f name="v${VERSION}" -F draft=true -F prerelease=false \
+              -F "body=@RELEASE_NOTE.md" --jq .id)
+          fi
+          echo "id=${id}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
   # ─── Desktop: macOS (arm64 + x86_64) + Windows ────────────────────────
   build-desktop:
+    needs: create-release
     permissions:
       contents: write
     strategy:
@@ -138,11 +194,12 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          tagName: app-v__VERSION__
-          releaseName: 'v__VERSION__'
+          releaseId: ${{ needs.create-release.outputs.id }}
+          # 传了 releaseId 时 action 不替换 __VERSION__；tagName 只用来把 latest.json 里草稿期的
+          # untagged 下载地址改写成发布后的 tag 地址，所以必须是实际 tag。
+          tagName: ${{ needs.create-release.outputs.tag }}
+          # 写进 latest.json 的 notes（更新弹窗正文）
           releaseBody: ${{ steps.notes.outputs.body }}
-          releaseDraft: true
-          prerelease: false
           args: ${{ matrix.args }}
           updaterJsonPreferNsis: true
           retryAttempts: 3
@@ -150,11 +207,11 @@ jobs:
 
   # ─── Android: aarch64 APK ─────────────────────────────────────────────
   build-android:
+    needs: create-release
     runs-on: ubuntu-latest
     permissions:
       contents: write
     outputs:
-      tag: ${{ steps.version.outputs.tag }}
       apk: ${{ steps.version.outputs.apk }}
 
     env:
@@ -277,37 +334,21 @@ jobs:
         id: version
         run: |
           version=$(jq -r .version src-tauri/tauri.conf.json)
-          # 必须与桌面 job tauri-action 的 tagName（app-v__VERSION__）一致
-          echo "tag=app-v${version}" >> "$GITHUB_OUTPUT"
           echo "apk=${{ env.APP_NAME }}_${version}_aarch64.apk" >> "$GITHUB_OUTPUT"
 
       - name: Upload APK to draft release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.version.outputs.tag }}
+          TAG: ${{ needs.create-release.outputs.tag }}
           APK: ${{ steps.version.outputs.apk }}
         run: |
           mv signed.apk "$APK"
-
-          # 草稿由桌面 job 的 tauri-action 创建，可能晚于本 job，按本版本的 tag 等它出现（最长 15 分钟）。
-          # 不能取「最新的草稿」：本版草稿还没建出来时会命中遗留的旧版草稿，APK 就传进了别的版本。
-          for i in $(seq 1 30); do
-            count=$(gh release list --limit 100 --json tagName --jq "[.[] | select(.tagName == \"$TAG\")] | length")
-            [ "$count" -gt 0 ] && break
-            echo "⏳ Waiting for release $TAG... ($i/30)"
-            sleep 30
-          done
-          # 同一 tag 有多个 release 时 gh 选哪个不确定，宁可失败也不猜
-          if [ "$count" -ne 1 ]; then
-            echo "::error::Expected exactly one release tagged $TAG, found $count"
-            exit 1
-          fi
-
+          # create-release 已保证该 tag 只有这一个草稿
           gh release upload "$TAG" "$APK" --clobber
 
   # ─── Finalize: inject Android platform + patch mirror proxy ──────────
   finalize:
-    needs: [build-desktop, build-android]
+    needs: [create-release, build-desktop, build-android]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -320,11 +361,19 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GHPROXY_URL: ${{ vars.GHPROXY_URL }}
           # 与 Android job 上传 APK 的是同一个 release 和文件，latest.json 里的地址才指得到它
-          TAG: ${{ needs.build-android.outputs.tag }}
+          TAG: ${{ needs.create-release.outputs.tag }}
           APK: ${{ needs.build-android.outputs.apk }}
         run: |
           # 没有 latest.json 时桌面和 Android 都收不到更新，直接失败
           gh release download "$TAG" -p "latest.json" --clobber
+
+          # 桌面三个 job 各自「下载 latest.json → 并入本平台 → 传回」，几乎同时结束时后传的会覆盖先传的。
+          # 缺了的平台收不到更新，所以缺平台就失败，重跑本 workflow 补齐。
+          missing=$(jq -r '["darwin-aarch64","darwin-x86_64","windows-x86_64"] - (.platforms | keys) | join(" ")' latest.json)
+          if [ -n "$missing" ]; then
+            echo "::error::latest.json is missing platforms: $missing"
+            exit 1
+          fi
 
           # 注入 android-aarch64 平台
           APK_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${APK}"
